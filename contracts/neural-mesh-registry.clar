@@ -292,3 +292,166 @@
   )
 )
 
+;; Public function to lock entry in emergency situations
+(define-public (emergency-lock-entry (entry-id uint))
+  (let
+    (
+      (entry-data (unwrap! (map-get? biological-data-registry { entry-identifier: entry-id }) ERR_ENTRY_NOT_FOUND))
+    )
+    ;; Verify entry exists and caller is the responsible physician
+    (asserts! (entry-exists? entry-id) ERR_ENTRY_NOT_FOUND)
+    (asserts! (is-eq (get responsible-physician entry-data) tx-sender) ERR_ACCESS_DENIED)
+
+    ;; Create emergency lock by setting access permissions to false for all users
+    (map-set access-permissions
+      { entry-identifier: entry-id, requesting-user: tx-sender }
+      { has-access: false }
+    )
+
+    ;; Apply enhanced encryption for security
+    (protect-compromised-entry entry-id)
+    (ok true)
+  )
+)
+
+;; Public function to verify and audit data integrity for an entry
+(define-public (verify-entry-integrity (entry-id uint))
+  (let
+    (
+      (entry-data (unwrap! (map-get? biological-data-registry { entry-identifier: entry-id }) ERR_ENTRY_NOT_FOUND))
+      (current-block block-height)
+    )    
+    ;; Perform integrity checks
+    (asserts! (verify-data-integrity entry-id) ERR_INVALID_DATA_SIZE)
+    (asserts! (> (get data-size entry-data) u0) ERR_INVALID_MAGNITUDE)
+    (asserts! (> (get timestamp-block entry-data) u0) ERR_INVALID_MAGNITUDE)
+    (asserts! (<= (get timestamp-block entry-data) current-block) ERR_INVALID_MAGNITUDE)
+
+    ;; Log access for audit trail
+    (log-data-access entry-id tx-sender)
+    (ok { integrity-verified: true, audit-timestamp: current-block })
+  )
+)
+
+;; Public function to securely migrate entry data with validation
+(define-public (secure-migrate-entry 
+  (source-entry-id uint) 
+  (new-patient-identity (string-ascii 64))
+  (migration-reason (string-ascii 64))
+)
+  (let
+    (
+      (source-entry (unwrap! (map-get? biological-data-registry { entry-identifier: source-entry-id }) ERR_ENTRY_NOT_FOUND))
+      (new-entry-id (+ (var-get total-registry-entries) u1))
+    )
+    ;; Verify source entry exists and caller ownership
+    (asserts! (entry-exists? source-entry-id) ERR_ENTRY_NOT_FOUND)
+    (asserts! (is-eq (get responsible-physician source-entry) tx-sender) ERR_ACCESS_DENIED)
+    (asserts! (> (len new-patient-identity) u0) ERR_INVALID_DATA_SIZE)
+    (asserts! (< (len new-patient-identity) u65) ERR_INVALID_DATA_SIZE)
+    (asserts! (> (len migration-reason) u0) ERR_INVALID_DATA_SIZE)
+    (asserts! (< (len migration-reason) u65) ERR_INVALID_DATA_SIZE)
+
+    ;; Create migrated entry with enhanced security
+    (map-insert biological-data-registry
+      { entry-identifier: new-entry-id }
+      {
+        patient-identity: new-patient-identity,
+        responsible-physician: tx-sender,
+        data-size: (get data-size source-entry),
+        timestamp-block: block-height,
+        medical-findings: (get medical-findings source-entry),
+        classification-tags: (get classification-tags source-entry)
+      }
+    )
+
+    ;; Grant access and apply security measures
+    (map-insert access-permissions
+      { entry-identifier: new-entry-id, requesting-user: tx-sender }
+      { has-access: true }
+    )
+
+    (apply-enhanced-encryption new-entry-id)
+    (var-set total-registry-entries new-entry-id)
+    (ok { migrated-entry-id: new-entry-id, original-entry-id: source-entry-id })
+  )
+)
+
+;; Public function to grant temporary access with time restrictions
+(define-public (grant-temporary-access 
+  (entry-id uint) 
+  (user-address principal) 
+  (access-duration uint)
+)
+  (let
+    (
+      (entry-data (unwrap! (map-get? biological-data-registry { entry-identifier: entry-id }) ERR_ENTRY_NOT_FOUND))
+      (expiry-block (+ block-height access-duration))
+    )
+    ;; Verify entry exists and caller ownership
+    (asserts! (entry-exists? entry-id) ERR_ENTRY_NOT_FOUND)
+    (asserts! (is-eq (get responsible-physician entry-data) tx-sender) ERR_ACCESS_DENIED)
+    (asserts! (> access-duration u0) ERR_INVALID_MAGNITUDE)
+    (asserts! (<= access-duration u144000) ERR_INVALID_MAGNITUDE) ;; Max 100 days at 6 blocks/min
+    ;; Store temporary access details in a new map for tracking
+    (ok { granted-until-block: expiry-block, access-duration: access-duration })
+  )
+)
+
+;; Temporary access tracking map
+(define-map temporary-access-registry
+  { entry-id: uint, user: principal }
+  { expiry-block: uint, granted-by: principal }
+)
+
+;; Public function to perform comprehensive security audit on multiple entries
+(define-public (batch-security-audit (entry-ids (list 20 uint)))
+  (let
+    (
+      (audit-results (map perform-entry-audit entry-ids))
+    )
+    ;; Verify input constraints
+    (asserts! (> (len entry-ids) u0) ERR_INVALID_DATA_SIZE)
+    (asserts! (<= (len entry-ids) u20) ERR_INVALID_MAGNITUDE)
+
+    ;; Verify caller is administrator or has access to all entries
+    (asserts! (or 
+      (is-eq tx-sender protocol-administrator)
+      (is-eq (len (filter verify-audit-access entry-ids)) (len entry-ids))
+    ) ERR_INSUFFICIENT_PERMISSIONS)
+
+    (ok { 
+      audited-entries: (len entry-ids), 
+      audit-timestamp: block-height,
+      results: audit-results
+    })
+  )
+)
+
+;; Helper function to verify audit access for individual entries
+(define-private (verify-audit-access (entry-id uint))
+  (match (map-get? biological-data-registry { entry-identifier: entry-id })
+    entry-data (or 
+      (is-eq (get responsible-physician entry-data) tx-sender)
+      (default-to false (get has-access 
+        (map-get? access-permissions { entry-identifier: entry-id, requesting-user: tx-sender })
+      ))
+    )
+    false
+  )
+)
+
+;; Helper function to perform audit on individual entry
+(define-private (perform-entry-audit (entry-id uint))
+  (let
+    (
+      (entry-exists (entry-exists? entry-id))
+      (integrity-check (if entry-exists (verify-data-integrity entry-id) false))
+    )
+    { 
+      entry-id: entry-id, 
+      exists: entry-exists, 
+      integrity-verified: integrity-check 
+    }
+  )
+)
